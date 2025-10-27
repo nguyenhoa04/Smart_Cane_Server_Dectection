@@ -1,192 +1,100 @@
-import ssl
-import paho.mqtt.client as mqtt
+# main.py — MQTT LAN (Mosquitto) receiver for ESP32-CAM, YOLO inference, publish JSON
+import json, time, sys, signal
 import numpy as np
-import torch
-from PIL import Image
-import re
-import json
 import cv2
-from pyexpat.errors import messages
+import paho.mqtt.client as mqtt
 from ultralytics import YOLO
 
-model = YOLO('best.pt')
+# ==== MQTT (LAN) ====
+MQTT_HOST = "localhost"          # nếu chạy cùng máy với broker; hoặc đặt IP Wi-Fi của Mac
+MQTT_PORT = 1883
+TOPIC_IMAGE = "cam/image"
+TOPIC_JSON  = "smartcane/detections"   # ESP32 Master lắng nghe JSON duy nhất
 
-# tien xu ly anh
+# ==== YOLO ====
+MODEL_PATH = "best.pt"           # đặt file cạnh script
+CONF_THRESHOLD = 0.45
+IMG_SIZE = 320
+DRAW = True
 
-def preprocess_img(img):
-    blurred_img = cv2.GaussianBlur(img,(5,5),0)
-    lab = cv2.cvtColor(blurred_img, cv2.COLOR_BGR2LAB)
-    l, a, b = cv2.split(lab)
-    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-    l = clahe.apply(l)
-    lab = cv2.merge((l, a, b))
-    enhanced_img = cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
-    return Image.fromarray(cv2.cvtColor(enhanced_img, cv2.COLOR_BGR2RGB))
+model = YOLO(MODEL_PATH)
 
-# ket noi mqtt
-def on_connect(client,userdata, flags,rc):
-    print(f"Hive MQ connected, code: {rc}")
-    client.subscribe("cam/image", qos = 1)
+def safe_imshow(name, img):
+    try:
+        cv2.imshow(name, img)
+        cv2.waitKey(1)
+    except cv2.error:
+        pass
 
+def best_detection(results):
+    if not results or len(results)==0: return None, -1.0, None
+    r0 = results[0]
+    if r0.boxes is None or len(r0.boxes)==0: return None, -1.0, None
+    xyxy = r0.boxes.xyxy.cpu().numpy()
+    conf = r0.boxes.conf.cpu().numpy()
+    cls  = r0.boxes.cls.cpu().numpy().astype(int)
+    names = r0.names
+    bi = int(np.argmax(conf))
+    label = names.get(int(cls[bi]), str(int(cls[bi])))
+    c = float(conf[bi])
+    x1,y1,x2,y2 = map(int, xyxy[bi])
+    return label, c, (x1,y1,x2,y2)
+
+# ==== MQTT Callbacks (API v2 để khỏi cảnh báo) ====
+def on_connect(client, userdata, flags, reason_code, properties):
+    print(f"[MQTT] Connected rc={reason_code}")
+    client.subscribe(TOPIC_IMAGE, qos=0)
 
 def on_message(client, userdata, msg):
-    if msg.topic == "cam/image":
-        print(f"Received image: {len(msg.payload)} bytes")
-        nparr = np.frombuffer(msg.payload, np.uint8)
-        img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-        if img is None:
-         print("Failed to decode image.")
-         return
+    if msg.topic != TOPIC_IMAGE: 
+        return
 
-        results = model(img)
-        dectections = results[0].boxes.xyxy.cpu().numpy()
-        confs = results[0].boxes.conf.cpu().numpy()
-        class_ids = results[0].boxes.cls.cpu().numpy()
-        class_names = results[0].names
+    nparr = np.frombuffer(msg.payload, np.uint8)
+    img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+    if img is None:
+        print("[ERR] imdecode failed")
+        return
 
-        max_conf = -1
-        best_label = None
-        has_detection = len(dectections) > 0
+    t0 = time.time()
+    results = model(img, imgsz=IMG_SIZE, verbose=False)
+    label, conf, box = best_detection(results)
+    dt_ms = (time.time()-t0)*1000.0
 
-        if has_detection:
+    if label is not None and conf >= CONF_THRESHOLD:
+        payload = json.dumps({"label": label, "score": round(float(conf), 4)})
+        client.publish(TOPIC_JSON, payload, qos=0)
+        print(f"[PUB] {payload}  {dt_ms:.1f} ms")
+        if DRAW and box:
+            x1,y1,x2,y2 = box
+            cv2.rectangle(img,(x1,y1),(x2,y2),(0,255,0),2)
+            cv2.putText(img,f"{label}:{conf:.2f}",(x1,max(0,y1-8)),
+                        cv2.FONT_HERSHEY_SIMPLEX,0.6,(0,255,0),2)
+    else:
+        # <<< QUAN TRỌNG: luôn publish JSON unknown trên TOPIC_JSON
+        payload = json.dumps({"label": "unknown", "score": 0.0})
+        client.publish(TOPIC_JSON, payload, qos=0)
+        print(f"[PUB] {payload}  {dt_ms:.1f} ms")
 
-            for i, box in enumerate(dectections):
-                x1, y1, x2, y2 = map(int,box)
-                conf = confs[i]
-                class_id = int(class_ids[i])
-                class_name = class_names[class_id]
+    if DRAW:
+        safe_imshow("YOLO Detection", img)
 
+def cleanup(*_):
+    try: cv2.destroyAllWindows()
+    except: pass
+    sys.exit(0)
 
-                print(f"Checking {class_name} with confidence {conf:.2f}")  # Debug
-                if conf > max_conf:
-                    max_conf = conf
-                    best_label = class_name
-                    best_box = (x1, y1, x2, y2)
+def main():
+    signal.signal(signal.SIGINT, cleanup)
+    signal.signal(signal.SIGTERM, cleanup)
 
-        if has_detection and max_conf >= 0.6:
-            try:
-                result = client.publish("object/image", best_label, qos=1)
-                if result.rc == mqtt.MQTT_ERR_SUCCESS:
-                    print(f"gui nhan den object/image: {best_label}")
-                else:
-                    print(f"khong gui duoc,{result.rc}")
-            except Exception as e:
-                print(f"loi mqtt: {e}")
-        else:
-            try:
-                result = client.publish("object/image","unknown", qos = 1)
-                if result.rc == mqtt.MQTT_ERR_SUCCESS:
-                    print("no detection")
-                else:
-                    print(f"khong gui nhan 'unknown', code: {result.rc} ")
-            except Exception as e:
-                print(f"loi gui 'unknown' den MQTT: {e}")
+    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
+    client.on_connect = on_connect
+    client.on_message = on_message
+    client.reconnect_delay_set(min_delay=1, max_delay=10)
 
+    print("[MQTT] Connecting LAN broker...")
+    client.connect(MQTT_HOST, MQTT_PORT, keepalive=60)
+    client.loop_forever()
 
-        if has_detection and max_conf >= 0.65 and best_box:
-            x1, y1, x2, y2 = best_box
-            cv2.rectangle(img, (x1, y1 - 10), (x2, y2), (0, 255, 0), 2)
-            cv2.putText(img, best_label, (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2)
-            print(f"Displayed {best_label} with confidence {max_conf:.2f}")
-
-        cv2.imshow("YOLO Detection", img)
-        cv2.waitKey(1)
-        cv2.destroyAllWindows()
-
-#mqtt client
-client = mqtt.Client()
-client.on_connect = on_connect
-client.on_message = on_message
-client.tls_set()
-client.username_pw_set("tuduchiep123", "Tuduchiep1405")
-
-print("Connecting to HiveMQ Cloud.")
-client.connect("e081335f47cb4fb78a222c0bca0ac487.s1.eu.hivemq.cloud", 8883, 60)
-client.loop_forever()
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-# def preprocess_image(img):
-#     blurred_img = cv2.GaussianBlur(img, (5, 5), 0)
-#     lab = cv2.cvtColor(blurred_img, cv2.COLOR_BGR2LAB)
-#     l, a, b = cv2.split(lab)
-#     clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-#     l = clahe.apply(l)
-#     lab = cv2.merge((l, a, b))
-#     enhanced_img = cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
-#     return Image.fromarray(cv2.cvtColor(enhanced_img, cv2.COLOR_BGR2RGB))
-#
-# def on_connect(client, userdata, flags, rc):
-#     print(f"HiveMQ Connected, code: {rc}")
-#     client.subscribe("cam/image", qos = 1 )
-#
-# def on_message(client, userdata, msg):
-#     if msg.topic == "cam/image":
-#         print(f"Received image from ESP32-CAM: {len(msg.payload)} bytes")
-#         nparr = np.frombuffer(msg.payload, np.uint8)
-#         img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-#         if img is None:
-#             print("Failed to decode image.")
-#             return
-#
-#         results = model(img)
-#         dectections = results[0].boxes.xyxy.cpu().numpy()
-#         confs = results[0].boxes.conf.cpu().numpy()
-#         class_ids = results[0].boxes.cls.cpu().numpy()
-#         class_names = results[0].names
-#
-#
-#         for i, box in enumerate(dectections):
-#             x1, y1, x2, y2 = map(int,box)
-#             conf = confs[i]
-#             class_id = int(class_ids[i])
-#             class_name = class_names[class_id]
-#
-#
-#             if conf >= 0.65:
-#                 cv2.rectangle(img, (x1,y1 -10), (x2,y2), (0,255,0), 2)
-#                 label = f"{class_name}: {conf:.2f}"
-#                 cv2.putText(img, label, (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2)
-#                 print(f"Detected {class_name} with confidence {conf:.2f} at {x1},{y1},{x2},{y2}")
-#
-#         cv2.imshow("YOLO Detection", img)
-#         cv2.waitKey(1)
-#         cv2.destroyAllWindows()
-#
-#
-#
-# #Mqtt client
-# client = mqtt.Client()
-# client.on_connect = on_connect
-# client.on_message = on_message
-# client.tls_set()
-# client.username_pw_set("tuduchiep123", "Tuduchiep1405")
-#
-# print("Connecting to HiveMQ Cloud...")
-# client.connect("e081335f47cb4fb78a222c0bca0ac487.s1.eu.hivemq.cloud", 8883, 60)
-# client.loop_forever()
+if __name__ == "__main__":
+    main()
